@@ -1,0 +1,33 @@
+# Local configs (use *_config.example.json as templates) — contain the AES key.
+client_config.json
+server_config.json
+
+# Built binaries
+/client
+/server
+/moose-client
+/moose-server
+/moose-server-linux
+/bin/
+/dist/
+/release/
+*.exe
+goose-client*
+moose-client*
+endpoint_cache.json
+
+# Go build/test artifacts
+*.test
+*.out
+coverage.*
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+deploy.sh
+
+# Misc
+*.token
+*.log
