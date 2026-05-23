@@ -1248,6 +1248,17 @@ func (c *Client) routeRx(f *frame.Frame) {
 				f.SessionID[:4], ttfb.Milliseconds(), s.Target)
 		}
 	}
+	if f.HasFlag(frame.FlagUDP) {
+		c.mu.Lock()
+		c.lastActivity[f.SessionID] = time.Now()
+		c.mu.Unlock()
+		select {
+		case s.RxChan <- f.Payload:
+		default:
+			// Buffer full, drop packet (UDP is allowed to drop)
+		}
+		return
+	}
 	if f.HasFlag(frame.FlagRST) {
 		// Server has no state for this session (e.g. it restarted). Tear it down
 		// immediately so the SOCKS client gets an error and reconnects cleanly.

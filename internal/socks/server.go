@@ -53,9 +53,25 @@ func ServeListener(_ context.Context, ln net.Listener, factory SessionFactory, u
 			log.Printf("[socks] new session %x for %s", s.ID[:4], addr)
 			return NewVirtualConn(s), nil
 		}),
-		socks5.WithAssociateHandle(func(_ context.Context, w io.Writer, _ *socks5.Request) error {
-			_ = socks5.SendReply(w, statute.RepCommandNotSupported, nil)
-			return fmt.Errorf("UDP associate not supported")
+		socks5.WithAssociateHandle(func(_ context.Context, w io.Writer, req *socks5.Request) error {
+			sess := factory("udp-associate")
+			if sess == nil {
+				_ = socks5.SendReply(w, statute.RepServerFailure, nil)
+				return fmt.Errorf("session creation refused for UDP")
+			}
+			relay, bindAddr, err := NewUDPRelay(sess)
+			if err != nil {
+				sess.RequestClose()
+				_ = socks5.SendReply(w, statute.RepServerFailure, nil)
+				return err
+			}
+			_ = socks5.SendReply(w, statute.RepSuccess, bindAddr.(*net.UDPAddr))
+			log.Printf("[socks] UDP associate %x via %s", sess.ID[:4], bindAddr)
+			// Block until the client closes the TCP control connection (RFC 1928)
+			buf := make([]byte, 1)
+			_, _ = io.ReadFull(req.Reader, buf)
+			relay.Close()
+			return nil
 		}),
 		socks5.WithResolver(noopResolver{}),
 	}

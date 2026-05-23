@@ -6,7 +6,9 @@ package exit
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -123,6 +125,11 @@ type Config struct {
 	RateLimit     int    // optional max requests per minute per IP
 }
 
+type udpKey struct {
+	SessionID [frame.SessionIDLen]byte
+	Target    string
+}
+
 // Server holds the per-process session state.
 type Server struct {
 	cfg          Config
@@ -131,6 +138,8 @@ type Server struct {
 	dns          *dnsCache
 	debugTiming  bool
 	rateLimiter  *ipRateLimiter
+	udpConns     map[udpKey]*net.UDPConn
+	udpLastActive map[udpKey]time.Time
 
 	mu           sync.Mutex
 	sessions     map[[frame.SessionIDLen]byte]*session.Session
@@ -198,6 +207,8 @@ func New(cfg Config) (*Server, error) {
 		lastActivity: make(map[[frame.SessionIDLen]byte]time.Time),
 		dialFail:     make(map[string]time.Time),
 		activity:     make(chan struct{}, 1),
+		udpConns:     make(map[udpKey]*net.UDPConn),
+		udpLastActive: make(map[udpKey]time.Time),
 	}
 	s.upstreamReadPool.New = func() interface{} {
 		buf := make([]byte, upstreamReadBuf)
@@ -491,6 +502,16 @@ func (s *Server) routeIncoming(f *frame.Frame) {
 	sess, exists := s.sessions[f.SessionID]
 	s.mu.Unlock()
 
+	if f.HasFlag(frame.FlagUDP) {
+		if !exists {
+			log.Printf("[exit] UDP frame for unknown session %x, sending RST", f.SessionID[:4])
+			s.queuePendingRST(f.SessionID)
+			return
+		}
+		s.handleIncomingUDP(f.SessionID, f.Payload)
+		return
+	}
+
 	if !exists {
 		if !f.HasFlag(frame.FlagSYN) {
 			log.Printf("[exit] frame for unknown session (no SYN), sending RST")
@@ -539,6 +560,14 @@ func (s *Server) tearDownSession(sid [frame.SessionIDLen]byte) {
 	delete(s.firstReply, sid)
 	delete(s.upstreams, sid)
 	delete(s.lastActivity, sid)
+	// Clean up UDP connections for this session
+	for key, conn := range s.udpConns {
+		if key.SessionID == sid {
+			conn.Close()
+			delete(s.udpConns, key)
+			delete(s.udpLastActive, key)
+		}
+	}
 	s.mu.Unlock()
 	if upstream != nil {
 		_ = upstream.Close()
@@ -553,6 +582,24 @@ func (s *Server) tearDownSession(sid [frame.SessionIDLen]byte) {
 // openSession dials the upstream target, creates a Session for the given ID,
 // registers it, and spawns the bidirectional pump goroutines.
 func (s *Server) openSession(id [frame.SessionIDLen]byte, target string) (*session.Session, error) {
+	if target == "udp-associate" {
+		sess := session.New(id, target, false)
+		sess.SetOnTx(func() {
+			s.mu.Lock()
+			s.txReady[id] = struct{}{}
+			s.mu.Unlock()
+			s.kick()
+		})
+		s.mu.Lock()
+		s.sessions[id] = sess
+		s.firstReply[id] = struct{}{}
+		s.lastActivity[id] = time.Now()
+		s.mu.Unlock()
+		s.stats.sessionsOpen.Add(1)
+		log.Printf("[exit] new UDP session %x", id[:4])
+		return sess, nil
+	}
+
 	var upstream net.Conn
 	var res *dialResult
 	if s.cfg.UpstreamProxy != "" {
@@ -769,6 +816,15 @@ func (s *Server) gcIdleSessions() {
 		if v.upstream != nil {
 			_ = v.upstream.Close()
 		}
+		s.mu.Lock()
+		for key, conn := range s.udpConns {
+			if key.SessionID == v.id {
+				conn.Close()
+				delete(s.udpConns, key)
+				delete(s.udpLastActive, key)
+			}
+		}
+		s.mu.Unlock()
 		if v.sess != nil {
 			v.sess.CloseRx()
 			v.sess.Stop()
@@ -788,6 +844,7 @@ func (s *Server) runIdleGCLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.gcIdleSessions()
+			s.gcUDPConns()
 		}
 	}
 }
@@ -855,5 +912,113 @@ func isBackoffEligibleDialErr(err error) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func (s *Server) handleIncomingUDP(sid [frame.SessionIDLen]byte, payload []byte) {
+	if len(payload) < 2 {
+		return
+	}
+	targetLen := int(binary.BigEndian.Uint16(payload[:2]))
+	if len(payload) < 2+targetLen {
+		return
+	}
+	target := string(payload[2 : 2+targetLen])
+	dgram := payload[2+targetLen:]
+
+	key := udpKey{SessionID: sid, Target: target}
+	s.mu.Lock()
+	conn, exists := s.udpConns[key]
+	s.mu.Unlock()
+
+	if !exists {
+		var err error
+		conn, err = s.dialUDP(sid, target)
+		if err != nil {
+			log.Printf("[exit] dial UDP to %s: %v", target, err)
+			return
+		}
+	}
+
+	s.mu.Lock()
+	s.udpLastActive[key] = time.Now()
+	s.mu.Unlock()
+
+	_, err := conn.Write(dgram)
+	if err != nil {
+		log.Printf("[exit] UDP write to %s: %v", target, err)
+	}
+}
+
+func (s *Server) dialUDP(sid [frame.SessionIDLen]byte, target string) (*net.UDPConn, error) {
+	conn, err := net.Dial("udp", target)
+	if err != nil {
+		return nil, err
+	}
+	udpConn, ok := conn.(*net.UDPConn)
+	if !ok {
+		conn.Close()
+		return nil, fmt.Errorf("not a UDP connection")
+	}
+
+	key := udpKey{SessionID: sid, Target: target}
+	s.mu.Lock()
+	s.udpConns[key] = udpConn
+	s.udpLastActive[key] = time.Now()
+	s.mu.Unlock()
+
+	go s.pumpUDPReplies(sid, target, udpConn)
+	return udpConn, nil
+}
+
+func (s *Server) pumpUDPReplies(sid [frame.SessionIDLen]byte, target string, conn *net.UDPConn) {
+	defer func() {
+		conn.Close()
+		key := udpKey{SessionID: sid, Target: target}
+		s.mu.Lock()
+		if current, exists := s.udpConns[key]; exists && current == conn {
+			delete(s.udpConns, key)
+			delete(s.udpLastActive, key)
+		}
+		s.mu.Unlock()
+	}()
+
+	buf := make([]byte, 65535)
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		if n > 0 {
+			s.mu.Lock()
+			sess, exists := s.sessions[sid]
+			s.mu.Unlock()
+			if !exists {
+				return
+			}
+
+			targetBytes := []byte(target)
+			payload := make([]byte, 2+len(targetBytes)+n)
+			binary.BigEndian.PutUint16(payload[:2], uint16(len(targetBytes)))
+			copy(payload[2:], targetBytes)
+			copy(payload[2+len(targetBytes):], buf[:n])
+
+			sess.EnqueueTxUDP(payload)
+		}
+	}
+}
+
+func (s *Server) gcUDPConns() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for key, lastActive := range s.udpLastActive {
+		if now.Sub(lastActive) > 60*time.Second {
+			if conn, ok := s.udpConns[key]; ok {
+				conn.Close()
+			}
+			delete(s.udpConns, key)
+			delete(s.udpLastActive, key)
+		}
 	}
 }

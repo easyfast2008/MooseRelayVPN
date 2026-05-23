@@ -48,6 +48,7 @@ type Session struct {
 	txCond  *sync.Cond
 	rxCond  *sync.Cond
 	txBuf   []byte
+	udpOutbox [][]byte
 	txSeq   uint64
 	rxSeq   uint64
 	rxQueue map[uint64]*frame.Frame
@@ -134,6 +135,11 @@ func (s *Session) Stop() {
 	s.rxInbox = nil
 	s.rxInboxHead = 0
 	s.rxInboxBytes = 0
+	// Drop any queued UDP frames.
+	for i := range s.udpOutbox {
+		s.udpOutbox[i] = nil
+	}
+	s.udpOutbox = nil
 	s.txCond.Broadcast()
 	s.rxCond.Broadcast()
 	s.mu.Unlock()
@@ -239,7 +245,7 @@ func (s *Session) CloseRx() {
 func (s *Session) HasPendingTx() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.synNeeded || len(s.txBuf) > 0 || (s.closeReq && !s.finSent)
+	return s.synNeeded || len(s.txBuf) > 0 || len(s.udpOutbox) > 0 || (s.closeReq && !s.finSent)
 }
 
 // HasPendingSYN reports whether the next drain will emit a SYN frame.
@@ -286,7 +292,7 @@ func (s *Session) drainTx(maxPayload, maxFrames int) []*frame.Frame {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if !s.synNeeded && len(s.txBuf) == 0 && !(s.closeReq && !s.finSent) {
+	if !s.synNeeded && len(s.txBuf) == 0 && len(s.udpOutbox) == 0 && !(s.closeReq && !s.finSent) {
 		return nil
 	}
 
@@ -303,6 +309,9 @@ func (s *Session) drainTx(maxPayload, maxFrames int) []*frame.Frame {
 		// First data chunk may ride on SYN, so payload-only frame count is
 		// bounded by ceil(len(txBuf)/maxPayload).
 		estFrames += (len(s.txBuf) + maxPayload - 1) / maxPayload
+	}
+	if len(s.udpOutbox) > 0 {
+		estFrames += len(s.udpOutbox)
 	}
 	if s.closeReq && !s.finSent {
 		estFrames++
@@ -337,6 +346,24 @@ func (s *Session) drainTx(maxPayload, maxFrames int) []*frame.Frame {
 			s.txBuf = s.txBuf[n:]
 		}
 		frames = append(frames, f)
+	}
+
+	// Drain UDP outbox.
+	for len(s.udpOutbox) > 0 && canAppend() {
+		payload := s.udpOutbox[0]
+		s.udpOutbox[0] = nil
+		s.udpOutbox = s.udpOutbox[1:]
+		f := &frame.Frame{
+			SessionID: s.ID,
+			Seq:       s.txSeq,
+			Flags:     frame.FlagUDP,
+			Payload:   payload,
+		}
+		s.txSeq++
+		frames = append(frames, f)
+	}
+	if len(s.udpOutbox) == 0 {
+		s.udpOutbox = nil
 	}
 
 	// Remaining payload chunks.
@@ -476,4 +503,19 @@ func (s *Session) deliverRx(f *frame.Frame) bool {
 		s.Stop()
 	}
 	return closeAfter
+}
+
+// EnqueueTxUDP appends a UDP payload to the session's UDP outbox.
+// Safe to call concurrently.
+func (s *Session) EnqueueTxUDP(payload []byte) {
+	s.mu.Lock()
+	if s.closeReq {
+		s.mu.Unlock()
+		return
+	}
+	s.udpOutbox = append(s.udpOutbox, payload)
+	s.mu.Unlock()
+	if cb := s.OnTxFunc(); cb != nil {
+		cb()
+	}
 }
