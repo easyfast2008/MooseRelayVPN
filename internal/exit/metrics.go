@@ -44,6 +44,8 @@ func (s *Server) metricsHandler() http.Handler {
 		fmt.Fprintf(&b, "moose_rsts_sent_total %d\n", s.stats.rstSent.Load())
 		fmt.Fprintf(&b, "# HELP moose_decode_failures_total Frame batches that failed to decode (likely key mismatch).\n# TYPE moose_decode_failures_total counter\n")
 		fmt.Fprintf(&b, "moose_decode_failures_total %d\n", s.stats.decodeFailures.Load())
+		fmt.Fprintf(&b, "# HELP moose_rate_limited_total Requests rejected by rate limiter.\n# TYPE moose_rate_limited_total counter\n")
+		fmt.Fprintf(&b, "moose_rate_limited_total %d\n", s.stats.rateLimited.Load())
 
 		// Gauges
 		s.mu.Lock()

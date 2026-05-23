@@ -26,6 +26,7 @@ func main() {
 		AESKeyHex:     cfg.AESKeyHex,
 		DebugTiming:   cfg.DebugTiming,
 		UpstreamProxy: cfg.UpstreamProxy,
+		RateLimit:     cfg.RateLimit,
 	})
 	if err != nil {
 		log.Fatalf("exit: %v", err)

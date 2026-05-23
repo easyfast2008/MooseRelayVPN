@@ -19,6 +19,7 @@ type Server struct {
 	AESKeyHex     string
 	DebugTiming   bool
 	UpstreamProxy string // optional socks5://host:port; when set, all outbound dials go through this proxy
+	RateLimit     int    // optional max requests per minute per IP
 }
 
 type serverFile struct {
@@ -35,6 +36,9 @@ type serverFile struct {
 	// (e.g. Cloudflare WARP on socks5://127.0.0.1:40000). Useful when the VPS
 	// datacenter IP is blocked by certain sites.
 	UpstreamProxy string `json:"upstream_proxy"`
+
+	// Optional: max requests per minute per source IP. 0 or omitted means unlimited.
+	RateLimit int `json:"rate_limit"`
 
 	// Legacy keys kept as fallback for existing deployments.
 	ListenAddr string `json:"listen_addr"`
@@ -105,11 +109,17 @@ func LoadServer(path string) (*Server, error) {
 		upstreamProxy = u.Host
 	}
 
+	rateLimit := f.RateLimit
+	if rateLimit < 0 {
+		return nil, fmt.Errorf("rate_limit cannot be negative")
+	}
+
 	c := Server{
 		ListenAddr:    net.JoinHostPort(listenHost, strconv.Itoa(listenPort)),
 		AESKeyHex:     key,
 		DebugTiming:   f.DebugTiming,
 		UpstreamProxy: upstreamProxy,
+		RateLimit:     rateLimit,
 	}
 	return &c, nil
 }

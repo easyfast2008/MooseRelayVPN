@@ -120,6 +120,7 @@ type Config struct {
 	AESKeyHex     string // 64-char hex
 	DebugTiming   bool   // when true, log per-session dial breakdown and first-read latency
 	UpstreamProxy string // optional "host:port" of a local SOCKS5 proxy (e.g. WARP on 127.0.0.1:40000)
+	RateLimit     int    // optional max requests per minute per IP
 }
 
 // Server holds the per-process session state.
@@ -129,6 +130,7 @@ type Server struct {
 	dial         func(network, address string, timeout time.Duration) (net.Conn, error)
 	dns          *dnsCache
 	debugTiming  bool
+	rateLimiter  *ipRateLimiter
 
 	mu           sync.Mutex
 	sessions     map[[frame.SessionIDLen]byte]*session.Session
@@ -168,6 +170,7 @@ type serverStats struct {
 	dialsFail      atomic.Uint64
 	rstSent        atomic.Uint64
 	decodeFailures atomic.Uint64
+	rateLimited    atomic.Uint64
 }
 
 // New constructs an exit Server.
@@ -177,12 +180,17 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	dialFn := dialFunc(cfg.UpstreamProxy)
+	var rl *ipRateLimiter
+	if cfg.RateLimit > 0 {
+		rl = newIPRateLimiter(cfg.RateLimit, time.Minute)
+	}
 	s := &Server{
 		cfg:          cfg,
 		aead:         aead,
 		dial:         dialFn,
 		dns:          newDNSCache(),
 		debugTiming:  cfg.DebugTiming,
+		rateLimiter:  rl,
 		sessions:     make(map[[frame.SessionIDLen]byte]*session.Session),
 		txReady:      make(map[[frame.SessionIDLen]byte]struct{}),
 		firstReply:   make(map[[frame.SessionIDLen]byte]struct{}),
@@ -326,6 +334,11 @@ func (s *Server) runDialFailGCLoop(ctx context.Context) {
 func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if s.rateLimiter != nil && !s.rateLimiter.Allow(extractIP(r)) {
+		s.stats.rateLimited.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
 	s.stats.requests.Add(1)
