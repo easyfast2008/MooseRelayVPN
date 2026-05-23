@@ -18,6 +18,8 @@ import (
 // Client is the relay-tunnel client config.
 type Client struct {
 	ListenAddr         string
+	SocksUser          string   // optional SOCKS5 username; empty = no auth
+	SocksPass          string   // optional SOCKS5 password
 	GoogleIP           string   // "ip:port"; empty when direct relay_urls mode is used
 	SNIHosts           []string // one or more TLS SNI names; empty when direct relay_urls mode is used
 	ScriptURLs         []string // one or more relay endpoints (Apps Script URLs or direct relay_urls)
@@ -38,6 +40,12 @@ type clientFile struct {
 	// Local SOCKS listener.
 	SocksHost string `json:"socks_host"`
 	SocksPort int    `json:"socks_port"`
+
+	// Optional SOCKS5 username/password authentication.
+	// When both are set, clients must authenticate before using the proxy.
+	// When omitted, the proxy accepts any connection (backward-compatible).
+	SocksUser string `json:"socks_user"`
+	SocksPass string `json:"socks_pass"`
 
 	// Google front endpoint.
 	GoogleHost string `json:"google_host"`
@@ -242,6 +250,12 @@ func LoadClient(path string) (*Client, error) {
 		return nil, fmt.Errorf("socks_port %d is out of range (must be 1-65535)", listenPort)
 	}
 
+	socksUser := strings.TrimSpace(f.SocksUser)
+	socksPass := strings.TrimSpace(f.SocksPass)
+	if (socksUser != "" && socksPass == "") || (socksUser == "" && socksPass != "") {
+		return nil, fmt.Errorf("socks_user and socks_pass must both be set or both be empty in %s", path)
+	}
+
 	relayURLs := make([]string, 0, len(f.RelayURLs))
 	for _, raw := range f.RelayURLs {
 		normalized, nerr := normalizeRelayURL(raw)
@@ -309,6 +323,8 @@ func LoadClient(path string) (*Client, error) {
 
 	c := Client{
 		ListenAddr:         net.JoinHostPort(listenHost, strconv.Itoa(listenPort)),
+		SocksUser:          socksUser,
+		SocksPass:          socksPass,
 		GoogleIP:           googleIP,
 		SNIHosts:           sniHosts,
 		ScriptURLs:         scriptURLs,

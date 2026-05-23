@@ -32,19 +32,19 @@ type SessionFactory func(target string) *session.Session
 // Blocks until ListenAndServe returns. Caller passes ctx for shutdown
 // signaling (the underlying go-socks5 library doesn't take a ctx, so this
 // just wires it through for parity with the rest of the codebase).
-func Serve(ctx context.Context, listenAddr string, factory SessionFactory) error {
+func Serve(ctx context.Context, listenAddr string, factory SessionFactory, user, pass string) error {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return err
 	}
-	return ServeListener(ctx, ln, factory)
+	return ServeListener(ctx, ln, factory, user, pass)
 }
 
 // ServeListener serves SOCKS5 on a caller-provided listener. The caller
 // retains ownership of the listener (Close is its responsibility); this
 // function returns when ln.Accept returns an error.
-func ServeListener(_ context.Context, ln net.Listener, factory SessionFactory) error {
-	server := socks5.NewServer(
+func ServeListener(_ context.Context, ln net.Listener, factory SessionFactory, user, pass string) error {
+	opts := []socks5.Option{
 		socks5.WithDial(func(_ context.Context, _, addr string) (net.Conn, error) {
 			s := factory(addr)
 			if s == nil {
@@ -58,7 +58,18 @@ func ServeListener(_ context.Context, ln net.Listener, factory SessionFactory) e
 			return fmt.Errorf("UDP associate not supported")
 		}),
 		socks5.WithResolver(noopResolver{}),
-	)
+	}
+
+	if user != "" && pass != "" {
+		creds := socks5.StaticCredentials{user: pass}
+		auth := socks5.UserPassAuthenticator{
+			Credentials: creds,
+		}
+		opts = append(opts, socks5.WithAuthMethods([]socks5.Authenticator{auth}))
+		log.Printf("[socks] SOCKS5 authentication enabled (user=%s)", user)
+	}
+
+	server := socks5.NewServer(opts...)
 	return server.Serve(&noDelayListener{Listener: ln})
 }
 

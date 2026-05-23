@@ -200,8 +200,13 @@ func main() {
 	})
 
 	go func() {
+		if cfg.SocksUser != "" {
+			log.Printf("[client] SOCKS5 authentication enabled (user=%s)", cfg.SocksUser)
+		} else {
+			log.Printf("[client] SOCKS5 authentication disabled (open proxy)")
+		}
 		log.Printf("[client] ready: local SOCKS5 is listening on %s", cfg.ListenAddr)
-		if err := socks.Serve(ctx, cfg.ListenAddr, factory); err != nil {
+		if err := socks.Serve(ctx, cfg.ListenAddr, factory, cfg.SocksUser, cfg.SocksPass); err != nil {
 			log.Fatalf("socks: %v", err)
 		}
 	}()

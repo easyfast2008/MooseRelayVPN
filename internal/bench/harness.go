@@ -120,7 +120,7 @@ func NewRig() (*Rig, error) {
 	go func() {
 		_ = socks.ServeListener(ctx, ln, func(target string) *session.Session {
 			return carr.NewSession(target)
-		})
+		}, "", "")
 	}()
 	// Allow the carrier loops to settle.
 	time.Sleep(50 * time.Millisecond)
